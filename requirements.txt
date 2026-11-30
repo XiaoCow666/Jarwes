@@ -1,0 +1,3 @@
+weixin-ilink-client>=0.1.3
+qrcode>=8.0
+pillow>=10.0
