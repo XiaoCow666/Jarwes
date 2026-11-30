@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarwes"
+version = "0.2.0"
+description = "WeChat-native Personal AI Agent powered by Google Antigravity CLI and official iLink protocol"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "weixin-ilink-client>=0.1.3",
+    "qrcode>=8.0",
+    "pillow>=10.0",
+]
+
+[project.scripts]
+jarwes = "jarwes.bridge:main"
+jarwes-login = "jarwes.login:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

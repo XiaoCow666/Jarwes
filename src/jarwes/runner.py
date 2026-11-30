@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from config import BridgeConfig
+from jarwes.config import BridgeConfig
 
 logger = logging.getLogger("wechat-agy-bridge.runner")
 
