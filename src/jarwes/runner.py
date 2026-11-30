@@ -310,6 +310,29 @@ def _extract_bridge_meta(text: str) -> tuple[str, dict[str, Any]]:
     return cleaned, meta
 
 
+def _is_transient_network_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    patterns = (
+        "unexpected eof",
+        "bad record mac",
+        "tls:",
+        "stream reading error",
+        "connection reset",
+        "connection refused",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "unavailable",
+        "502",
+        "503",
+        "504",
+        "network is unreachable",
+        "eof",
+    )
+    return any(p in low for p in patterns)
+
+
 def _clean_for_wechat(text: str) -> str:
     cleaned = _META_STRAY_RE.sub("", text)
     cleaned = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"\1", cleaned)
@@ -669,6 +692,42 @@ class AntigravityRunner:
             on_outbox_ready=on_outbox_ready,
             sent_outbox_hashes=hashes,
         )
+
+        # Auto-retry transient TLS/EOF/network glitches with exponential backoff
+        retry_delays = (3.0, 8.0)
+        for attempt_idx, delay in enumerate(retry_delays, start=1):
+            if rc == 0 or tracker.cancelled or tracker.interrupted:
+                break
+            if not _is_transient_network_error(err_msg):
+                break
+            logger.warning(
+                "Transient network error from agy (rc=%d, attempt %d/%d): %s -> retrying in %.0fs",
+                rc,
+                attempt_idx,
+                len(retry_delays),
+                err_msg[:200],
+                delay,
+            )
+            tracker.current_action = f"网络抖动，{int(delay)}秒后自动重试（第 {attempt_idx} 次）…"
+            if on_live_message is not None and attempt_idx == 1:
+                try:
+                    await on_live_message("刚才网络抖了一下，正在自动重试，不用重发~", False)
+                except Exception:
+                    pass
+            await asyncio.sleep(delay)
+            if tracker.cancelled or tracker.interrupted:
+                break
+            retry_session = conv_id or session_id
+            rc, conv_id, reply_text, err_msg = await self._invoke_stream(
+                prompt_arg,
+                task_dir,
+                outbox_dir,
+                retry_session,
+                tracker,
+                on_live_message=on_live_message,
+                on_outbox_ready=on_outbox_ready,
+                sent_outbox_hashes=hashes,
+            )
 
         # Retry cleanly as a new conversation if resuming a stale session failed
         if rc != 0 and session_id and not tracker.cancelled and not tracker.interrupted:

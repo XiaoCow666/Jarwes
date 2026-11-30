@@ -137,18 +137,23 @@ bash scripts/login.sh
 ### 4. 启动服务
 
 ```powershell
-# Windows
+# Windows（前台调试）
 .\scripts\start.ps1
+
+# Windows（推荐：脱离终端/IDE 独立后台常驻，自带崩溃拉起与断网续跑）
+.\scripts\start_detached.ps1
 ```
 
 ```bash
 # macOS / Linux
 bash scripts/start.sh
+# 或带看门狗常驻
+bash scripts/watchdog.sh
 ```
 
-看到 `HTTP Request: POST https://ilinkai.weixin.qq.com/ilink/bot/msg/notifystart "HTTP/1.1 200 OK"` 就说明已经连上，直接在手机微信里发 `/status` 测试连通。
+看到 `HTTP Request: POST https://ilinkai.weixin.qq.com/ilink/bot/msg/notifystart "HTTP/1.1 200 OK"`（后台模式可看 `data/bridge.log`）就说明已经连上，直接在手机微信里发 `/status` 测试连通。
 
-> 需要挂在海外 Linux 服务器 24 小时运行（含 `systemd` 配置与排查步骤），请看 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+> 需要注册 Windows 开机登录自启（`.\scripts\install_autostart.ps1`），或挂在海外 Linux 服务器 24 小时运行（含 `systemd` 配置与排查步骤），请看 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ---
 

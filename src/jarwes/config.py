@@ -68,6 +68,8 @@ class BridgeConfig:
     sessions_path: Path
     memory_path: Path
     schedules_path: Path
+    queue_path: Path
+    pid_path: Path
     qr_image_path: Path
     account_alias: str
     agy_bin: str
@@ -111,6 +113,8 @@ def load_config() -> BridgeConfig:
         sessions_path=data_dir / "sessions.json",
         memory_path=data_dir / "wechat_memory.md",
         schedules_path=data_dir / "schedules.json",
+        queue_path=data_dir / "pending_tasks.json",
+        pid_path=data_dir / "bridge.pid",
         qr_image_path=data_dir / "wechat_login_qr.png",
         account_alias=os.environ.get("WECHAT_ACCOUNT_ALIAS", "default").strip() or "default",
         agy_bin=discover_agy_bin(),

@@ -10,10 +10,12 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import signal
 import time
@@ -36,6 +38,7 @@ from jarwes.config import BridgeConfig, load_config
 from jarwes.memory_store import WeChatMemoryStore
 from jarwes.runner import AntigravityRunner, LiveTaskProgress
 from jarwes.schedule_store import ScheduleStore
+from jarwes.task_queue import DurableTaskQueue
 
 logging.basicConfig(
     level=logging.INFO,
@@ -207,10 +210,17 @@ class SessionStore:
         entry = self._data.get(peer_id) or {}
         summary = str(entry.get("last_completed_summary") or "").strip()
         completed_at = entry.get("last_completed_at")
-        if not summary or not isinstance(completed_at, (int, float)):
+        if not isinstance(completed_at, (int, float)):
             return ""
         if time.time() - completed_at > max_age_seconds:
             return ""
+        files = entry.get("last_completed_files")
+        existing = [str(p) for p in files if Path(str(p)).exists()] if isinstance(files, list) else []
+        if not summary and not existing:
+            return ""
+        if existing:
+            base = summary or "上一个刚完成的任务"
+            return f"{base}（刚发出的本地文件：{', '.join(existing[:4])}）"
         return summary
 
     def set(self, peer_id: str, session_id: str, summary: str = "") -> None:
@@ -223,14 +233,21 @@ class SessionStore:
             entry["last_topic"] = summary
         self._save()
 
-    def mark_task_done(self, peer_id: str, summary: str = "") -> None:
-        """Clear active short-term session_id while keeping a tiny recent summary for 10m."""
+    def mark_task_done(
+        self,
+        peer_id: str,
+        summary: str = "",
+        produced_files: list[Path] | None = None,
+    ) -> None:
+        """Clear active short-term session_id while keeping a tiny recent summary & file paths for 10m."""
         entry = self._data.setdefault(peer_id, {})
         entry["session_id"] = ""
         entry["last_active_at"] = time.time()
         entry["last_completed_at"] = time.time()
         if summary:
             entry["last_completed_summary"] = summary
+        if produced_files:
+            entry["last_completed_files"] = [str(p.resolve()) for p in produced_files[:6]]
         self._save()
 
     def clear(self, peer_id: str) -> None:
@@ -305,6 +322,8 @@ class PendingBatch:
     interrupt_prev_steps: list[str] = field(default_factory=list)
     interrupt_orig_text: str = ""
     interrupt_orig_files: list[Path] = field(default_factory=list)
+    wal_id: str = ""
+    recovered: bool = False
     timer_task: asyncio.Task[None] | None = None
     pack_ack_task: asyncio.Task[None] | None = None
 
@@ -330,6 +349,7 @@ class WeChatAntigravityBridge:
         self.memory = WeChatMemoryStore(cfg.memory_path)
         self.schedules = ScheduleStore(cfg.schedules_path)
         self.sent_media = SentMediaIndex(cfg.data_dir / "sent_media_index.json")
+        self.queue = DurableTaskQueue(cfg.queue_path)
         self.runner = AntigravityRunner(cfg)
 
         self._peer_locks: dict[str, asyncio.Lock] = {}
@@ -566,6 +586,22 @@ class WeChatAntigravityBridge:
             return
 
         # Smart auto-debounce: wait longer when only media has arrived so user can add text/more images
+        # Persist to durable WAL *before* handle_message returns so even a crash mid-debounce never drops messages
+        batch.wal_id = self.queue.enqueue(
+            peer_id=batch.peer_id,
+            context_token=batch.context_token,
+            texts=batch.texts,
+            files=batch.files,
+            task_dir=batch.task_dir,
+            pack_mode=False,
+            is_interrupt=batch.is_interrupt,
+            interrupt_resume_session=batch.interrupt_resume_session,
+            interrupt_prev_steps=batch.interrupt_prev_steps,
+            interrupt_orig_text=batch.interrupt_orig_text,
+            interrupt_orig_files=batch.interrupt_orig_files,
+            task_id=batch.wal_id or None,
+        )
+
         if batch.timer_task is not None and not batch.timer_task.done():
             batch.timer_task.cancel()
 
@@ -622,6 +658,9 @@ class WeChatAntigravityBridge:
                 if batch.timer_task is not None and not batch.timer_task.done():
                     batch.timer_task.cancel()
                     batch.timer_task = None
+                if batch.wal_id:
+                    self.queue.complete(batch.wal_id)
+                    batch.wal_id = ""
             if rest_text:
                 batch.texts.append(rest_text)
             await client.send_text(
@@ -806,9 +845,75 @@ class WeChatAntigravityBridge:
         self._dispatch_batch(batch)
 
     def _dispatch_batch(self, batch: PendingBatch) -> None:
+        if batch.task_dir is not None and not batch.recovered:
+            batch.wal_id = self.queue.enqueue(
+                peer_id=batch.peer_id,
+                context_token=batch.context_token,
+                texts=batch.texts,
+                files=batch.files,
+                task_dir=batch.task_dir,
+                pack_mode=batch.pack_mode,
+                is_interrupt=batch.is_interrupt,
+                interrupt_resume_session=batch.interrupt_resume_session,
+                interrupt_prev_steps=batch.interrupt_prev_steps,
+                interrupt_orig_text=batch.interrupt_orig_text,
+                interrupt_orig_files=batch.interrupt_orig_files,
+                task_id=batch.wal_id or None,
+            )
         task = asyncio.create_task(self._execute_batch(batch))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    async def _send_text_reliable(
+        self,
+        client: AsyncWeixinIlinkClient,
+        peer_id: str,
+        text: str,
+        *,
+        context_token: str = "",
+    ) -> None:
+        delays = (0.0, 1.5, 4.0, 8.0)
+        last_exc: Exception | None = None
+        for idx, delay in enumerate(delays):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                await client.send_text(peer_id, text, context_token=context_token or None)
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("send_text failed (attempt %d/%d): %s", idx + 1, len(delays), exc)
+        if last_exc is not None:
+            raise last_exc
+
+    async def _send_media_reliable(
+        self,
+        client: AsyncWeixinIlinkClient,
+        peer_id: str,
+        content: bytes,
+        *,
+        kind: MediaKind,
+        file_name: str,
+        context_token: str = "",
+    ):
+        delays = (0.0, 2.0, 5.0)
+        last_exc: Exception | None = None
+        for idx, delay in enumerate(delays):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                return await client.send_media(
+                    peer_id,
+                    content,
+                    kind=kind,
+                    file_name=file_name,
+                    context_token=context_token or None,
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("send_media(%s) failed (attempt %d/%d): %s", file_name, idx + 1, len(delays), exc)
+        assert last_exc is not None
+        raise last_exc
 
     async def _set_typing_safe(
         self,
@@ -890,14 +995,29 @@ class WeChatAntigravityBridge:
             if not batch.is_interrupt and self._queued_count.get(peer_id, 0) > 0:
                 self._queued_count[peer_id] -= 1
 
+            if batch.wal_id:
+                self.queue.mark_running(batch.wal_id)
+
             assert batch.task_dir is not None
             outbox_dir = batch.task_dir / "outbox"
+            outbox_dir.mkdir(parents=True, exist_ok=True)
             combined_text = "\n".join(batch.texts).strip()
 
-            if self.cfg.send_ack and not batch.is_interrupt:
+            if batch.recovered:
+                try:
+                    await self._send_text_reliable(
+                        client,
+                        peer_id,
+                        "刚才后台重启了一下，正在接着处理你上一条消息，不用重发~",
+                        context_token=token,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to send recovery notice: %s", exc)
+            elif self.cfg.send_ack and not batch.is_interrupt:
                 summary = batch.summary_counts()
                 try:
-                    await client.send_text(
+                    await self._send_text_reliable(
+                        client,
                         peer_id,
                         f"收到啦（{summary}），我开始处理，有进展随时跟你说~",
                         context_token=token,
@@ -947,7 +1067,8 @@ class WeChatAntigravityBridge:
 
             async def _send_one_outbox_file(path: Path, is_image: bool) -> None:
                 kind = MediaKind.IMAGE if is_image else MediaKind.FILE
-                receipt = await client.send_media(
+                receipt = await self._send_media_reliable(
+                    client,
                     peer_id,
                     path.read_bytes(),
                     kind=kind,
@@ -1046,11 +1167,15 @@ class WeChatAntigravityBridge:
                 if result.interrupted:
                     if result.session_id:
                         self.sessions.set(peer_id, result.session_id)
+                    if batch.wal_id:
+                        self.queue.complete(batch.wal_id)
                     logger.info("Old turn interrupted cleanly to handle user's new input.")
                     return
 
                 if result.cancelled:
-                    await client.send_text(peer_id, "好，停下来了。", context_token=token)
+                    if batch.wal_id:
+                        self.queue.complete(batch.wal_id)
+                    await self._send_text_reliable(client, peer_id, "好，停下来了。", context_token=token)
                     return
 
                 # Silently persist any newly noticed WeChat-only long-term memory
@@ -1084,11 +1209,17 @@ class WeChatAntigravityBridge:
                         )
 
                 # Auto-clean short-term context if Antigravity confirmed the task is complete
+                produced_files = list(result.outbox_images) + list(result.outbox_files)
                 if result.task_done is True:
-                    self.sessions.mark_task_done(peer_id, summary=result.task_summary)
+                    self.sessions.mark_task_done(
+                        peer_id,
+                        summary=result.task_summary,
+                        produced_files=produced_files,
+                    )
                     logger.info(
-                        "Task confirmed done -> auto-cleared short-term context (summary=%r)",
+                        "Task confirmed done -> auto-cleared short-term context (summary=%r, files=%d)",
                         result.task_summary,
+                        len(produced_files),
                     )
                 elif result.session_id:
                     self.sessions.set(peer_id, result.session_id, summary=result.task_summary)
@@ -1111,7 +1242,7 @@ class WeChatAntigravityBridge:
                     reply_text = f"任务已完成（耗时 {elapsed}s），请查看下方回传的截图/文件。"
 
                 for chunk in _split_text(reply_text, self.cfg.max_text_chunk_chars):
-                    await client.send_text(peer_id, chunk, context_token=token)
+                    await self._send_text_reliable(client, peer_id, chunk, context_token=token)
 
                 for img_path in result.outbox_images:
                     try:
@@ -1122,7 +1253,8 @@ class WeChatAntigravityBridge:
                         sent_outbox_hashes[img_path] = digest
                     except Exception as exc:
                         logger.error("Failed to send image %s: %s", img_path, exc)
-                        await client.send_text(
+                        await self._send_text_reliable(
+                            client,
                             peer_id,
                             f"[图片发送失败: {img_path.name}] {exc}",
                             context_token=token,
@@ -1137,20 +1269,34 @@ class WeChatAntigravityBridge:
                         sent_outbox_hashes[file_path] = digest
                     except Exception as exc:
                         logger.error("Failed to send file %s: %s", file_path, exc)
-                        await client.send_text(
+                        await self._send_text_reliable(
+                            client,
                             peer_id,
                             f"[文件发送失败: {file_path.name}] {exc}",
                             context_token=token,
                         )
+
+                if batch.wal_id:
+                    self.queue.complete(batch.wal_id)
+            except asyncio.CancelledError:
+                logger.warning(
+                    "Batch %s interrupted by service shutdown; keeping WAL entry for restart recovery.",
+                    batch.wal_id or "(none)",
+                )
+                raise
             except Exception as exc:
                 logger.exception("Unhandled error while executing batch for %s", peer_id)
                 try:
-                    await client.send_text(
+                    await self._send_text_reliable(
+                        client,
                         peer_id,
                         f"处理任务时遇到内部错误：{exc}",
                         context_token=token,
                     )
+                    if batch.wal_id:
+                        self.queue.complete(batch.wal_id)
                 except Exception:
+                    # Outbound reply also failed (likely network down); keep WAL entry so restart can recover
                     pass
             finally:
                 done_event.set()
@@ -1158,7 +1304,94 @@ class WeChatAntigravityBridge:
                 self._active_progress.pop(peer_id, None)
                 await self._set_typing_safe(client, peer_id, False, token)
 
+    def _acquire_pid_lock(self) -> bool:
+        pid_path = self.cfg.pid_path
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        my_pid = os.getpid()
+        if pid_path.exists():
+            try:
+                old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if old_pid != my_pid and _pid_is_alive(old_pid):
+                    logger.warning(
+                        "检测到已有 Jarwes 实例正在运行 (PID=%d, lock=%s)，本次启动退出以避免重复连接。",
+                        old_pid,
+                        pid_path,
+                    )
+                    return False
+            except Exception:
+                pass
+        tmp = pid_path.with_suffix(".tmp")
+        tmp.write_text(str(my_pid), encoding="utf-8")
+        tmp.replace(pid_path)
+        return True
+
+    def _release_pid_lock(self) -> None:
+        pid_path = self.cfg.pid_path
+        try:
+            if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _recover_pending_tasks(self) -> int:
+        entries = self.queue.recoverable_tasks()
+        if not entries:
+            return 0
+        recovered_count = 0
+        for entry in entries:
+            peer_id = str(entry.get("peer_id") or "").strip()
+            if not peer_id:
+                self.queue.complete(str(entry.get("task_id") or ""))
+                continue
+            texts = [str(t) for t in entry.get("texts") or [] if str(t).strip()]
+            files = [Path(p) for p in entry.get("files") or [] if Path(p).exists()]
+            if not texts and not files:
+                self.queue.complete(str(entry.get("task_id") or ""))
+                continue
+            task_dir_str = str(entry.get("task_dir") or "").strip()
+            task_dir = Path(task_dir_str) if task_dir_str else self._make_task_dir(peer_id)
+            (task_dir / "inbox").mkdir(parents=True, exist_ok=True)
+            (task_dir / "outbox").mkdir(parents=True, exist_ok=True)
+            context_token = str(entry.get("context_token") or "").strip()
+            if context_token:
+                self._peer_context_tokens[peer_id] = context_token
+            batch = PendingBatch(
+                peer_id=peer_id,
+                context_token=context_token,
+                texts=texts,
+                files=files,
+                task_dir=task_dir,
+                pack_mode=bool(entry.get("pack_mode", False)),
+                is_interrupt=bool(entry.get("is_interrupt", False)),
+                interrupt_resume_session=str(entry.get("interrupt_resume_session") or "") or None,
+                interrupt_prev_steps=[str(s) for s in entry.get("interrupt_prev_steps") or []],
+                interrupt_orig_text=str(entry.get("interrupt_orig_text") or ""),
+                interrupt_orig_files=[
+                    Path(p) for p in entry.get("interrupt_orig_files") or [] if Path(p).exists()
+                ],
+                wal_id=str(entry.get("task_id") or ""),
+                recovered=True,
+            )
+            logger.info(
+                "Recovering unfinished WAL task %s for %s (%s)",
+                batch.wal_id,
+                peer_id,
+                batch.summary_counts(),
+            )
+            self._dispatch_batch(batch)
+            recovered_count += 1
+        return recovered_count
+
     async def serve(self) -> int:
+        if not self._acquire_pid_lock():
+            return 42
+
+        try:
+            return await self._serve_locked()
+        finally:
+            self._release_pid_lock()
+
+    async def _serve_locked(self) -> int:
         cred_store = JsonCredentialStore(self.cfg.credentials_path)
         credentials = await cred_store.get(self.cfg.account_alias)
         if credentials is None:
@@ -1189,9 +1422,10 @@ class WeChatAntigravityBridge:
                 pass
 
         logger.info(
-            "微信 ↔ Antigravity 桥接已启动！account=%s, owner=%s",
+            "微信 ↔ Antigravity 桥接已启动！account=%s, owner=%s, pid=%d",
             credentials.account_id,
             credentials.user_id,
+            os.getpid(),
         )
         logger.info(
             "默认模型: %s | 合并防抖: 纯媒体 %.0fs / 含文字 %.0fs | 攒包模式: /pack ... /go",
@@ -1202,9 +1436,32 @@ class WeChatAntigravityBridge:
 
         async with AsyncWeixinIlinkClient(credentials, state_store=state_store) as client:
             self._client = client
+            recovered = self._recover_pending_tasks()
+            if recovered:
+                logger.info("已自动恢复 %d 个重启前未完成的消息任务。", recovered)
             scheduler_task = asyncio.create_task(self._scheduler_loop(client, stop_event))
             try:
-                await client.run(self.handle_message, stop_event=stop_event)
+                reconnect_delay = 3.0
+                while not stop_event.is_set():
+                    try:
+                        await client.run(self.handle_message, stop_event=stop_event)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if stop_event.is_set():
+                            break
+                        logger.warning(
+                            "微信长轮询连接中断 (%s: %s)，%.0f 秒后自动重连...",
+                            type(exc).__name__,
+                            exc,
+                            reconnect_delay,
+                        )
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
+                        except asyncio.TimeoutError:
+                            pass
+                        reconnect_delay = min(reconnect_delay * 2.0, 30.0)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -1273,10 +1530,11 @@ class WeChatAntigravityBridge:
                 reply_text = f"定时任务「{title}」执行出错：\n{result.error_message}"
             if reply_text:
                 for chunk in _split_text(reply_text, self.cfg.max_text_chunk_chars):
-                    await client.send_text(peer_id, chunk, context_token=token)
+                    await self._send_text_reliable(client, peer_id, chunk, context_token=token)
             for img_path in result.outbox_images:
                 try:
-                    await client.send_media(
+                    await self._send_media_reliable(
+                        client,
                         peer_id,
                         img_path.read_bytes(),
                         kind=MediaKind.IMAGE,
@@ -1287,7 +1545,8 @@ class WeChatAntigravityBridge:
                     logger.error("Scheduled job failed to send image %s: %s", img_path, exc)
             for file_path in result.outbox_files:
                 try:
-                    await client.send_media(
+                    await self._send_media_reliable(
+                        client,
                         peer_id,
                         file_path.read_bytes(),
                         kind=MediaKind.FILE,
@@ -1299,6 +1558,34 @@ class WeChatAntigravityBridge:
             logger.info("Scheduled job [%s] %s completed.", job.get("id"), title)
         except Exception as exc:
             logger.exception("Scheduled job [%s] failed: %s", job.get("id"), exc)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if a process with the given PID is currently alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 async def _amain() -> int:

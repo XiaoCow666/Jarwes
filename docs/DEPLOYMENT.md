@@ -15,12 +15,27 @@ python -m venv .venv
 # 首次扫码绑定
 .\scripts\login.ps1
 
-# 启动桥接
+# 方式 A：前台调试运行
 .\scripts\start.ps1
+
+# 方式 B：推荐！脱离终端/IDE 独立后台常驻（带自动拉起看门狗与日志轮转）
+.\scripts\start_detached.ps1
+
+# 停止后台常驻进程
+.\scripts\stop_jarwes.ps1
 ```
 
-如果你希望开机静默自启，可以在 Windows「任务计划程序」里建一条登录触发任务，执行：
-`C:\path\to\Jarwes\.venv\Scripts\pythonw.exe C:\path\to\Jarwes\bridge.py`。
+后台日志默认输出到 `data/bridge.log`（UTF-8 编码，超过 5MB 自动轮转）。如果希望每次登录 Windows 自动在后台静默拉起，直接运行一键注册脚本（当前用户权限即可，不需要管理员）：
+
+```powershell
+# 注册开机登录自启（Windows 任务计划程序）
+.\scripts\install_autostart.ps1
+
+# 取消开机自启
+.\scripts\uninstall_autostart.ps1
+```
+
+> 即使服务在执行中途崩溃、重启或遇到短暂断网，已收到的消息都会先写入 `data/pending_tasks.json`，重新上线后会自动接着跑完，不需要在微信里重新发一遍。
 
 ## 二、Linux 海外云服务器 24×7 常驻
 

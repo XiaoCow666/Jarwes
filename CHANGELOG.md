@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.2.1 (2026-11-30)
+
+- 新增本地 WAL 任务队列（`data/pending_tasks.json`）：消息进防抖池即先落盘、回复完全发出后才清除；服务异常退出或重启后自动恢复未完成的消息任务，不再因重启或断网漏消息。
+- 新增双向网络容错与自动重试：`agy` 遇到 `tls: bad record MAC` / `unexpected EOF` 等网络闪断时自动退避重试（保留同一 `conv_id`），微信回传文本/文件及长轮询断线均支持自动退避重连。
+- 新增单实例 PID 锁（`data/bridge.pid`）与独立后台看门狗脚本（`scripts/start_detached.ps1`、`scripts/watchdog.ps1`、`scripts/stop_jarwes.ps1`、`scripts/install_autostart.ps1`、`scripts/watchdog.sh`），脱离终端/IDE 进程树常驻运行并自动轮转 `data/bridge.log`。
+- 短期完成提示（10 分钟内）新增保留最近产出的本地文件路径，刚生成完 PDF/表格立刻追问改稿可直接定位原文件。
+
 ## v0.2.0 (2026-11-30)
 
 - 目录重构为标准 `src/jarwes/` 包结构，补充 `pyproject.toml`（支持 `pip install -e .` 与 `python -m jarwes`），保留根目录 `bridge.py` / `login.py` 兼容入口。
